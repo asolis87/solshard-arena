@@ -18,6 +18,7 @@ import type { InputSnapshot, PowerUpDrop, Shard } from '../engine/types';
 import { RetroAudio } from './audio';
 import { Game } from './game';
 import { CHARACTERS } from './characters';
+import { ACHIEVEMENTS, loadHighScores } from './storage';
 import { WEAPONS } from './weapons';
 import { ENEMY_SPECS, createBoss } from './enemies';
 import { spawnShard } from './shards';
@@ -26,7 +27,7 @@ import { createEnemy as spawnEnemy } from './enemies';
 
 const DT = 1 / 60;
 
-function inp(over: Partial<InputSnapshot> & { downHeld?: boolean } = {}): InputSnapshot {
+function inp(over: Partial<InputSnapshot> & { downHeld?: boolean; moveY?: number } = {}): InputSnapshot {
   return {
     moveX: 0,
     jumpPressed: false,
@@ -51,7 +52,7 @@ function step(game: Game, frames: number, input: InputSnapshot = inp()): void {
   for (let i = 0; i < frames; i++) game.update(DT, input);
 }
 
-function makeGame(opts: { characterId?: 'kai' | 'vexa' | 'bram'; mode?: 'arcade' | 'endless'; seed?: number } = {}) {
+function makeGame(opts: { characterId?: 'kai' | 'vexa' | 'bram'; mode?: 'arcade' | 'endless'; seed?: number; storage?: Storage } = {}) {
   const audio = new RetroAudio();
   const assets = new AssetStore();
   const game = new Game({
@@ -60,8 +61,66 @@ function makeGame(opts: { characterId?: 'kai' | 'vexa' | 'bram'; mode?: 'arcade'
     audio,
     assets,
     seed: opts.seed ?? 42,
+    storage: opts.storage,
   });
   return { game, audio, assets };
+}
+
+class MemoryStorage implements Storage {
+  private map = new Map<string, string>();
+
+  get length(): number {
+    return this.map.size;
+  }
+
+  clear(): void {
+    this.map.clear();
+  }
+
+  getItem(key: string): string | null {
+    return this.map.has(key) ? (this.map.get(key) as string) : null;
+  }
+
+  key(index: number): string | null {
+    return [...this.map.keys()][index] ?? null;
+  }
+
+  removeItem(key: string): void {
+    this.map.delete(key);
+  }
+
+  setItem(key: string, value: string): void {
+    this.map.set(key, value);
+  }
+}
+
+function makeAudioStub(tracks: string[]) {
+  let muted = false;
+  const audio = {
+    unlock: vi.fn(),
+    isMuted: vi.fn(() => muted),
+    toggleMute: vi.fn(() => {
+      muted = !muted;
+      return muted;
+    }),
+    setTrack: vi.fn((track: string) => {
+      tracks.push(track);
+    }),
+    stopMusic: vi.fn(),
+    playShoot: vi.fn(),
+    playDryClick: vi.fn(),
+    playJump: vi.fn(),
+    playStomp: vi.fn(),
+    playBash: vi.fn(),
+    playShardPickup: vi.fn(),
+    playPowerUp: vi.fn(),
+    playExplosion: vi.fn(),
+    playHit: vi.fn(),
+    playHurt: vi.fn(),
+    playBossPhase: vi.fn(),
+    playSecret: vi.fn(),
+  };
+  return audio;
 }
 
 function started(opts: { characterId?: 'kai' | 'vexa' | 'bram'; mode?: 'arcade' | 'endless' } = {}) {
@@ -1001,5 +1060,305 @@ describe('power-ups and game feel', () => {
     game.setScreen('playing');
     expect(() => game.render(makeCtx())).not.toThrow();
     expect(VIRTUAL_HEIGHT).toBe(270);
+  });
+});
+
+describe('SOLSHARD S8/S9/S10 completion', () => {
+  it('unlocks first_blood on the first kill and persists it to storage', () => {
+    const storage = new MemoryStorage();
+    const { game, audio } = started();
+    const g = new Game({
+      characterId: 'kai',
+      mode: 'arcade',
+      audio,
+      assets: game.assets,
+      seed: 42,
+      storage,
+    });
+    g.start('kai', 'arcade');
+    quiet(g);
+    const powerSpy = vi.spyOn(audio, 'playPowerUp');
+    expect(g.unlocked.has('first_blood')).toBe(false);
+
+    const enemy = spawnEnemy(1200, 'skitter', new SeededRng(3), 1, {
+      x: 120,
+      y: FLOOR_Y - ENEMY_SPECS.skitter.h,
+    });
+    enemy.hp = 1;
+    g.enemies.push(enemy);
+    g.damageEnemy(enemy, 5);
+
+    expect(g.unlocked.has('first_blood')).toBe(true);
+    expect(powerSpy).toHaveBeenCalled();
+    expect(
+      g.floatingTexts.some((ft) => ft.text === `ACHIEVEMENT UNLOCKED: ${ACHIEVEMENTS.first_blood.title}`)
+    ).toBe(true);
+    const stored = JSON.parse(storage.getItem('solshard_achievements_v1') ?? '[]');
+    expect(stored).toContain('first_blood');
+  });
+
+  it('unlocks combo_25 when the shard combo reaches 25', () => {
+    const storage = new MemoryStorage();
+    const { game, audio } = makeGame({ storage });
+    game.start('kai', 'arcade');
+    quiet(game);
+    game.combo = 24;
+    game.player.ammo = 1;
+    const pc = playerCenter(game);
+    pushShardAt(game, pc.x, pc.y, 1, false);
+    game.update(DT, inp());
+    expect(game.combo).toBe(25);
+    expect(game.unlocked.has('combo_25')).toBe(true);
+    expect(audio.isMuted()).toBe(false);
+  });
+
+  it('unlocks golden_gentleman through triggerSecret and plays the secret jingle', () => {
+    const storage = new MemoryStorage();
+    const { game, audio } = makeGame({ storage });
+    const secretSpy = vi.spyOn(audio, 'playSecret');
+    const powerSpy = vi.spyOn(audio, 'playPowerUp');
+
+    game.triggerSecret();
+    expect(secretSpy).toHaveBeenCalled();
+    expect(game.unlocked.has('golden_gentleman')).toBe(true);
+    expect(powerSpy).toHaveBeenCalled();
+    expect(
+      game.floatingTexts.some(
+        (ft) => ft.text === `ACHIEVEMENT UNLOCKED: ${ACHIEVEMENTS.golden_gentleman.title}`
+      )
+    ).toBe(true);
+    expect(storage.getItem('solshard_achievements_v1') ?? '').toContain('golden_gentleman');
+  });
+
+  it('unlocks wave-clear achievements only when their conditions hold', () => {
+    const storage = new MemoryStorage();
+    const { game } = makeGame({ storage });
+    game.start('kai', 'arcade');
+    const reached = driveAndKill(game, 2500, () => game.director.wave === 2);
+    expect(reached).toBe(true);
+    expect(game.unlocked.has('trigger_discipline')).toBe(true);
+    expect(game.unlocked.has('untouchable')).toBe(true);
+
+    const storage2 = new MemoryStorage();
+    const { game: g2 } = makeGame({ storage: storage2 });
+    g2.start('kai', 'arcade');
+    g2.player.ammo = 0;
+    g2.update(DT, inp());
+    g2.player.ammo = 5;
+    const reached2 = driveAndKill(g2, 2500, () => g2.director.wave === 2);
+    expect(reached2).toBe(true);
+    expect(g2.unlocked.has('untouchable')).toBe(true);
+    expect(g2.unlocked.has('trigger_discipline')).toBe(false);
+  });
+
+  it('unlocks air_superiority after three Sky-Stomps in one run', () => {
+    const storage = new MemoryStorage();
+    const { game } = makeGame({ storage });
+    game.start('kai', 'arcade');
+    quiet(game);
+
+    for (let i = 0; i < 3; i++) {
+      const enemy = spawnEnemy(1300 + i, 'skitter', new SeededRng(i + 1), 1, {
+        x: game.player.x + 18,
+        y: FLOOR_Y - ENEMY_SPECS.skitter.h,
+      });
+      enemy.hp = 3;
+      enemy.maxHp = 3;
+      enemy.vx = 0;
+      enemy.aiTimer = 99;
+      game.enemies.push(enemy);
+      game.player.x = enemy.x;
+      game.player.y = enemy.y - game.player.h - 2;
+      game.player.vy = 120;
+      setGrounded(game.player, false);
+      game.player.invulnTimer = 5;
+      game.update(DT, inp({ jumpPressed: true, jumpHeld: true }));
+      if (i < 2) expect(game.unlocked.has('air_superiority')).toBe(false);
+      // Let the stomp hitstop expire before the next aerial stomp.
+      step(game, 4, inp());
+    }
+    expect(game.unlocked.has('air_superiority')).toBe(true);
+  });
+
+  it('cycles initials, changes slot, and saves the high score exactly once on gameover', () => {
+    const storage = new MemoryStorage();
+    const { game } = makeGame({ storage });
+    game.start('vexa', 'arcade');
+    quiet(game);
+    game.score = 4321;
+    game.player.shield = false;
+    for (let i = 0; i < 3; i++) {
+      game.player.invulnTimer = 0;
+      game.hurtPlayer(1);
+    }
+    expect(game.screenMode).toBe('gameover');
+
+    game.update(DT, inp({ confirmPressed: true }));
+    expect(game.screenMode).toBe('scores');
+    expect(game.initialsEntry).toBe(true);
+    expect(game.initialsSlots).toEqual(['A', 'A', 'A']);
+
+    // Cycle slot 0 down twice: A -> B -> C
+    game.update(DT, inp({ moveY: 1 }));
+    expect(game.initialsSlots[0]).toBe('B');
+    game.update(DT, inp());
+    game.update(DT, inp({ moveY: 1 }));
+    expect(game.initialsSlots[0]).toBe('C');
+
+    // Move to slot 1 and cycle A -> B
+    game.update(DT, inp());
+    game.update(DT, inp({ moveX: 1 }));
+    expect(game.initialsIndex).toBe(1);
+    game.update(DT, inp());
+    game.update(DT, inp({ moveY: 1 }));
+    expect(game.initialsSlots).toEqual(['C', 'B', 'A']);
+
+    // Confirm advances from slot 1 to slot 2, then saves.
+    game.update(DT, inp({ confirmPressed: true }));
+    expect(game.initialsIndex).toBe(2);
+    expect(game.initialsEntry).toBe(true);
+    game.update(DT, inp({ confirmPressed: true }));
+    expect(game.initialsEntry).toBe(false);
+
+    const saved = loadHighScores(storage);
+    expect(saved).toHaveLength(1);
+    expect(saved[0].initials).toBe('CBA');
+    expect(saved[0].character).toBe('vexa');
+    expect(saved[0].score).toBe(4321);
+    expect(saved[0].mode).toBe('arcade');
+    expect(saved[0].wave).toBe(1);
+    expect(typeof saved[0].date).toBe('string');
+
+    // Leaving scores never saves a duplicate.
+    game.update(DT, inp({ confirmPressed: true }));
+    expect(game.screenMode).toBe('title');
+    expect(loadHighScores(storage)).toHaveLength(1);
+  });
+
+  it('wraps initials A-Z and cycles slots with left/right', () => {
+    const storage = new MemoryStorage();
+    const { game } = makeGame({ storage });
+    game.start('kai', 'arcade');
+    quiet(game);
+    game.score = 900;
+    game.player.shield = false;
+    game.player.invulnTimer = 0;
+    game.hurtPlayer(5);
+    game.update(DT, inp({ confirmPressed: true }));
+    expect(game.screenMode).toBe('scores');
+
+    game.update(DT, inp({ moveY: -1 }));
+    expect(game.initialsSlots[0]).toBe('Z');
+    game.update(DT, inp());
+    game.update(DT, inp({ moveY: 1 }));
+    expect(game.initialsSlots[0]).toBe('A');
+    game.update(DT, inp());
+    game.update(DT, inp({ moveX: -1 }));
+    expect(game.initialsIndex).toBe(2);
+  });
+
+  it('navigates the pause menu and reaches controls, scores, quit, and resume', () => {
+    const { game } = started();
+    game.update(DT, inp({ pausePressed: true }));
+    expect(game.screenMode).toBe('paused');
+    expect(game.pausedIndex).toBe(0);
+    game.update(DT, inp({ confirmPressed: true }));
+    expect(game.screenMode).toBe('playing');
+
+    game.update(DT, inp({ pausePressed: true }));
+    expect(game.screenMode).toBe('paused');
+    expect(game.pausedIndex).toBe(0);
+    game.update(DT, inp({ moveY: 1 }));
+    expect(game.pausedIndex).toBe(1);
+    game.update(DT, inp());
+    game.update(DT, inp({ confirmPressed: true }));
+    expect(game.screenMode).toBe('controls');
+    expect(game.controlsReturn).toBe('paused');
+    game.update(DT, inp({ backPressed: true }));
+    expect(game.screenMode).toBe('paused');
+
+    game.update(DT, inp({ moveY: 1 }));
+    expect(game.pausedIndex).toBe(2);
+    game.update(DT, inp());
+    game.update(DT, inp({ confirmPressed: true }));
+    expect(game.screenMode).toBe('scores');
+    game.update(DT, inp({ backPressed: true }));
+    expect(game.screenMode).toBe('paused');
+
+    game.update(DT, inp({ moveY: 1 }));
+    expect(game.pausedIndex).toBe(3);
+    game.update(DT, inp());
+    game.update(DT, inp({ confirmPressed: true }));
+    expect(game.screenMode).toBe('title');
+  });
+
+  it('records music track changes for title, arena, boss, gameover, and victory with a stub audio recorder', () => {
+    const tracks: string[] = [];
+    const audio = makeAudioStub(tracks);
+    const assets = new AssetStore();
+    const game = new Game({
+      characterId: 'kai',
+      mode: 'arcade',
+      audio: audio as unknown as RetroAudio,
+      assets,
+      seed: 42,
+      storage: new MemoryStorage(),
+    });
+    expect(tracks).toContain('title');
+
+    game.update(DT, inp({ confirmPressed: true }));
+    expect(game.screenMode).toBe('select');
+    expect(audio.unlock).toHaveBeenCalled();
+    game.update(DT, inp({ confirmPressed: true }));
+    expect(game.screenMode).toBe('playing');
+    expect(tracks[tracks.length - 1]).toBe('arena');
+
+    // Wave 3 spawns a boss -> boss track, boss death -> back to arena.
+    game.director.startWave(3);
+    let sawBoss = false;
+    for (let i = 0; i < 900 && !sawBoss; i++) {
+      game.player.invulnTimer = 999;
+      game.update(DT, inp());
+      if (game.boss) {
+        sawBoss = true;
+        break;
+      }
+      for (const enemy of [...game.enemies]) game.damageEnemy(enemy, 99999);
+      if (game.boss) sawBoss = true;
+    }
+    expect(sawBoss).toBe(true);
+    expect(tracks).toContain('boss');
+    game.damageBoss(99999);
+    expect(tracks[tracks.length - 1]).toBe('arena');
+
+    // Wave 10 boss kill -> victory track + arcade_champion achievement.
+    game.director.startWave(10);
+    game.update(DT, inp());
+    const won = driveAndKill(game, 4000, () => game.screenMode === 'victory');
+    expect(won).toBe(true);
+    expect(tracks).toContain('victory');
+    expect(game.unlocked.has('boss_breaker')).toBe(true);
+    expect(game.unlocked.has('arcade_champion')).toBe(true);
+
+    // Game over track on another run.
+    const tracks2: string[] = [];
+    const audio2 = makeAudioStub(tracks2);
+    const g2 = new Game({
+      characterId: 'kai',
+      mode: 'arcade',
+      audio: audio2 as unknown as RetroAudio,
+      assets: new AssetStore(),
+      seed: 42,
+      storage: new MemoryStorage(),
+    });
+    g2.start('kai', 'arcade');
+    quiet(g2);
+    g2.player.shield = false;
+    for (let i = 0; i < 3; i++) {
+      g2.player.invulnTimer = 0;
+      g2.hurtPlayer(1);
+    }
+    expect(g2.screenMode).toBe('gameover');
+    expect(tracks2).toContain('gameover');
   });
 });

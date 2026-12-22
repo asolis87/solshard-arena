@@ -25,6 +25,7 @@ import {
   segmentRectHit,
 } from '../engine/math';
 import type {
+  AchievementId,
   ArenaConfig,
   BeamFX,
   Boss,
@@ -34,6 +35,7 @@ import type {
   EnemyKind,
   FloatingText,
   GameMode,
+  HighScoreEntry,
   InputSnapshot,
   Particle,
   Platform,
@@ -57,7 +59,20 @@ import { collectShards, spawnShard, updateShards } from './shards';
 import { createPlayer, setGrounded, updatePlayer } from './entities/player';
 import { updateEnemy } from './entities/enemyAI';
 import { updateBoss } from './entities/bossAI';
-import { loadHighScores } from './storage';
+import {
+  ACHIEVEMENTS,
+  loadAchievements,
+  loadHighScores,
+  saveHighScore,
+  unlockAchievement,
+} from './storage';
+import {
+  renderCharacterSelect,
+  renderControlsScreen,
+  renderPauseMenu,
+  renderScoresScreen,
+  renderWaveClearBanner,
+} from './screens';
 import type { RetroAudio } from './audio';
 
 const EMPTY_INPUT: InputSnapshot = {
@@ -81,6 +96,7 @@ const EMPTY_INPUT: InputSnapshot = {
 const DEFAULT_SEED = 0x50154a2d;
 const TITLE_ITEMS = ['START RUN', 'CONTROLS', 'HIGH SCORES'] as const;
 const POWER_UP_ORDER: PowerUpKind[] = ['speed', 'magnet', 'freeze', 'aegis'];
+const PAUSE_ITEM_COUNT = 4;
 
 export interface GameOptions {
   characterId: CharacterId;
@@ -89,6 +105,15 @@ export interface GameOptions {
   assets: AssetStore;
   onSecret?: () => void;
   seed?: number;
+  storage?: Storage;
+}
+
+function defaultStorage(): Storage | null {
+  try {
+    return typeof window !== 'undefined' ? window.localStorage : null;
+  } catch {
+    return null;
+  }
 }
 
 interface PlayerCallbacks {
@@ -173,7 +198,10 @@ export class Game {
   readonly assets: AssetStore;
   readonly onSecret?: () => void;
   readonly rng: SeededRng;
+  readonly storage: Storage | null;
 
+  unlocked: Set<AchievementId>;
+  highScores: HighScoreEntry[] = [];
   screen: ScreenMode = 'title';
   player: Player;
   enemies: Enemy[] = [];
@@ -200,9 +228,21 @@ export class Game {
 
   titleIndex = 0;
   selectIndex = 0;
+  pausedIndex = 0;
   controlsReturn: ScreenMode = 'title';
+  scoresReturn: ScreenMode = 'title';
+  initialsEntry = false;
+  initialsSlots: string[] = ['A', 'A', 'A'];
+  initialsIndex = 0;
 
   private nextId = 1;
+  private lastMoveY = 0;
+  private audioUnlocked = false;
+  private enemiesKilled = 0;
+  private skyStompCount = 0;
+  private waveHitZeroAmmo = false;
+  private waveTookDamage = false;
+  private runScoreSaved = false;
   private lastMoveX = 0;
   private waveKillCount = 0;
   private waveKillThreshold = 1;
@@ -219,6 +259,9 @@ export class Game {
     this.audio = opts.audio;
     this.assets = opts.assets;
     this.onSecret = opts.onSecret;
+    this.storage = opts.storage ?? defaultStorage();
+    this.unlocked = loadAchievements(this.storage);
+    this.highScores = loadHighScores(this.storage);
     this.rng = new SeededRng(this.seed);
 
     for (let i = 0; i < 36; i++) {
@@ -251,7 +294,22 @@ export class Game {
   triggerSecret(): void {
     this.audio.playSecret();
     this.addFloatingText(VIRTUAL_WIDTH / 2, 120, 'GOLDEN GENTLEMAN!', '#ffcf56', 1.6, 1.2);
+    this.unlockAchievementById('golden_gentleman');
     this.onSecret?.();
+  }
+
+  private unlockAchievementById(id: AchievementId): void {
+    if (!unlockAchievement(id, this.unlocked, this.storage)) return;
+    const def = ACHIEVEMENTS[id];
+    this.audio.playPowerUp();
+    this.addFloatingText(
+      VIRTUAL_WIDTH / 2,
+      140,
+      `ACHIEVEMENT UNLOCKED: ${def.title}`,
+      '#ffcf56',
+      2,
+      0.9
+    );
   }
 
   start(characterId: CharacterId, mode: GameMode): void {
@@ -275,6 +333,16 @@ export class Game {
     this.shakeMagnitude = 0;
     this.bossPhaseCount = 0;
     this.emergencySparkTimer = 0;
+    this.enemiesKilled = 0;
+    this.skyStompCount = 0;
+    this.waveHitZeroAmmo = false;
+    this.waveTookDamage = false;
+    this.runScoreSaved = false;
+    this.initialsEntry = false;
+    this.initialsIndex = 0;
+    this.initialsSlots = ['A', 'A', 'A'];
+    this.pausedIndex = 0;
+    this.highScores = loadHighScores(this.storage);
     this.splitPrismIds.clear();
     this.nextId = 1;
     this.director = new WaveDirector({ seed: this.seed, mode, startWave: 1 });
@@ -285,6 +353,8 @@ export class Game {
 
   private prepareWaveState(wave: number): void {
     this.arena = getArenaForWave(wave);
+    this.waveHitZeroAmmo = false;
+    this.waveTookDamage = false;
     this.waveKillCount = 0;
     this.scheduledPowerUp = powerUpForWave(wave);
     this.powerUpDropped = false;
@@ -300,45 +370,52 @@ export class Game {
     const safeDt = Math.min(Math.max(dt, 0), 0.05);
     this.time += safeDt;
 
+    if (!this.audioUnlocked && this.hasInputActivity(input)) {
+      this.audioUnlocked = true;
+      this.audio.unlock();
+    }
+
     if (input.mutePressed) {
       this.audio.toggleMute();
     }
+
+    const menuY = this.menuAxisY(input);
 
     switch (this.screen) {
       case 'title':
         this.updateTitleInput(input);
         this.lastMoveX = input.moveX;
+        this.lastMoveY = menuY;
         return;
       case 'select':
         this.updateSelectInput(input);
         this.lastMoveX = input.moveX;
+        this.lastMoveY = menuY;
         return;
       case 'controls':
         if (input.confirmPressed || input.backPressed) {
-          this.screen = this.controlsReturn;
+          const target = this.controlsReturn;
+          this.screen = target;
+          this.audio.setTrack(target === 'paused' ? 'arena' : 'title');
         }
         this.lastMoveX = input.moveX;
+        this.lastMoveY = menuY;
         return;
       case 'scores':
-        if (input.confirmPressed || input.backPressed) this.screen = 'title';
+        this.updateScoresInput(input);
         this.lastMoveX = input.moveX;
+        this.lastMoveY = menuY;
         return;
       case 'paused':
-        if (input.pausePressed || input.confirmPressed) {
-          this.screen = 'playing';
-        } else if (input.backPressed) {
-          this.screen = 'title';
-          this.audio.setTrack('title');
-        }
+        this.updatePausedInput(input);
         this.lastMoveX = input.moveX;
+        this.lastMoveY = menuY;
         return;
       case 'gameover':
       case 'victory':
-        if (input.confirmPressed || input.backPressed) {
-          this.screen = 'title';
-          this.audio.setTrack('title');
-        }
+        this.updateResultInput(input);
         this.lastMoveX = input.moveX;
+        this.lastMoveY = menuY;
         return;
       case 'playing':
       case 'wave_clear':
@@ -349,10 +426,16 @@ export class Game {
 
     if ((this.screen === 'playing' || this.screen === 'wave_clear') && input.pausePressed) {
       this.screen = 'paused';
+      this.pausedIndex = 0;
+      this.lastMoveX = input.moveX;
+      this.lastMoveY = menuY;
       return;
     }
 
     this.lastMoveX = input.moveX;
+    this.lastMoveY = menuY;
+
+    if (this.player.ammo === 0) this.waveHitZeroAmmo = true;
 
     // Hitstop freezes all simulation updates, but rendering continues.
     if (this.hitstopTimer > 0) {
@@ -382,6 +465,8 @@ export class Game {
       this.spawnBoss(waveResult.spawnBoss);
     }
     if (waveResult.clearing && this.screen === 'playing') {
+      if (!this.waveHitZeroAmmo) this.unlockAchievementById('trigger_discipline');
+      if (!this.waveTookDamage) this.unlockAchievementById('untouchable');
       this.screen = 'wave_clear';
     }
     if (waveResult.waveAdvanced) {
@@ -412,9 +497,42 @@ export class Game {
     this.updateHazardDamage();
     this.updateEmergencySpark(safeDt);
 
+    if (this.player.ammo === 0) this.waveHitZeroAmmo = true;
+
     if (this.shakeMagnitude > 0) {
       this.shakeMagnitude = Math.max(0, this.shakeMagnitude - 34 * safeDt);
     }
+  }
+
+  private hasInputActivity(input: InputSnapshot): boolean {
+    return (
+      input.moveX !== 0 ||
+      input.jumpPressed ||
+      input.jumpHeld ||
+      input.fireHeld ||
+      input.firePressed ||
+      input.bashPressed ||
+      input.pausePressed ||
+      input.mutePressed ||
+      input.confirmPressed ||
+      input.backPressed ||
+      input.weaponSelect !== null ||
+      input.weaponCycle !== 0 ||
+      input.aimDir !== null ||
+      input.aimPointer !== null ||
+      this.menuAxisY(input) !== 0
+    );
+  }
+
+  private menuAxisY(input: InputSnapshot): number {
+    const withY = input as InputSnapshot & { moveY?: number };
+    if (typeof withY.moveY === 'number' && withY.moveY !== 0) {
+      return Math.sign(withY.moveY);
+    }
+    if (input.aimDir && Math.abs(input.aimDir.y) > 0.5) {
+      return Math.sign(input.aimDir.y);
+    }
+    return 0;
   }
 
   private updateTitleInput(input: InputSnapshot): void {
@@ -423,26 +541,152 @@ export class Game {
       this.titleIndex = (this.titleIndex + moved + TITLE_ITEMS.length) % TITLE_ITEMS.length;
     }
     if (input.confirmPressed) {
+      this.audio.setTrack('title');
       if (this.titleIndex === 0) {
         this.screen = 'select';
       } else if (this.titleIndex === 1) {
         this.controlsReturn = 'title';
         this.screen = 'controls';
       } else {
+        this.scoresReturn = 'title';
+        this.initialsEntry = false;
+        this.highScores = loadHighScores(this.storage);
         this.screen = 'scores';
       }
     }
   }
 
   private updateSelectInput(input: InputSnapshot): void {
-    const moved = input.moveX !== 0 && this.lastMoveX === 0 ? Math.sign(input.moveX) : 0;
+    const hx = input.moveX !== 0 && this.lastMoveX === 0 ? Math.sign(input.moveX) : 0;
+    const vy = this.menuAxisY(input);
+    const vyEdge = vy !== 0 && this.lastMoveY === 0 ? vy : 0;
+    const moved = hx !== 0 ? hx : vyEdge;
     if (moved !== 0) {
       this.selectIndex = (this.selectIndex + moved + CHARACTER_ORDER.length) % CHARACTER_ORDER.length;
     }
     if (input.backPressed) {
       this.screen = 'title';
+      this.audio.setTrack('title');
     } else if (input.confirmPressed) {
       this.start(CHARACTER_ORDER[this.selectIndex], this.mode);
+    }
+  }
+
+  private updatePausedInput(input: InputSnapshot): void {
+    const vy = this.menuAxisY(input);
+    const vyEdge = vy !== 0 && this.lastMoveY === 0 ? vy : 0;
+    if (vyEdge !== 0) {
+      this.pausedIndex = (this.pausedIndex + vyEdge + PAUSE_ITEM_COUNT) % PAUSE_ITEM_COUNT;
+    }
+    if (input.pausePressed) {
+      this.screen = 'playing';
+      this.audio.setTrack('arena');
+      return;
+    }
+    if (input.backPressed) {
+      this.screen = 'title';
+      this.audio.setTrack('title');
+      return;
+    }
+    if (!input.confirmPressed) return;
+    if (this.pausedIndex === 0) {
+      this.screen = 'playing';
+      this.audio.setTrack('arena');
+    } else if (this.pausedIndex === 1) {
+      this.controlsReturn = 'paused';
+      this.screen = 'controls';
+      this.audio.setTrack('title');
+    } else if (this.pausedIndex === 2) {
+      this.scoresReturn = 'paused';
+      this.initialsEntry = false;
+      this.highScores = loadHighScores(this.storage);
+      this.screen = 'scores';
+      this.audio.setTrack('title');
+    } else {
+      this.screen = 'title';
+      this.audio.setTrack('title');
+    }
+  }
+
+  private updateResultInput(input: InputSnapshot): void {
+    if (input.backPressed) {
+      this.screen = 'title';
+      this.audio.setTrack('title');
+      return;
+    }
+    if (!input.confirmPressed) return;
+    if (this.score > 0 && !this.runScoreSaved) {
+      this.scoresReturn = 'title';
+      this.beginInitialsEntry();
+      this.screen = 'scores';
+      this.audio.setTrack('title');
+    } else {
+      this.screen = 'title';
+      this.audio.setTrack('title');
+    }
+  }
+
+  private beginInitialsEntry(): void {
+    this.initialsEntry = true;
+    this.initialsIndex = 0;
+    this.initialsSlots = ['A', 'A', 'A'];
+    this.highScores = loadHighScores(this.storage);
+  }
+
+  private saveRunScore(): void {
+    if (this.runScoreSaved) {
+      this.initialsEntry = false;
+      return;
+    }
+    const entry: HighScoreEntry = {
+      initials: this.initialsSlots.join(''),
+      character: this.characterId,
+      score: this.score,
+      wave: this.arena.wave,
+      mode: this.mode,
+      date: new Date().toISOString(),
+    };
+    this.highScores = saveHighScore(entry, this.storage);
+    this.runScoreSaved = true;
+    this.initialsEntry = false;
+    this.initialsIndex = 0;
+  }
+
+  private updateScoresInput(input: InputSnapshot): void {
+    const hx = input.moveX !== 0 && this.lastMoveX === 0 ? Math.sign(input.moveX) : 0;
+    const vy = this.menuAxisY(input);
+    const vyEdge = vy !== 0 && this.lastMoveY === 0 ? vy : 0;
+
+    if (this.initialsEntry) {
+      if (input.backPressed) {
+        this.initialsEntry = false;
+        const target = this.scoresReturn;
+        this.screen = target;
+        this.audio.setTrack(target === 'paused' ? 'arena' : 'title');
+        return;
+      }
+      if (hx !== 0) {
+        this.initialsIndex = (this.initialsIndex + hx + 3) % 3;
+      }
+      if (vyEdge !== 0) {
+        const current = this.initialsSlots[this.initialsIndex].charCodeAt(0) - 65;
+        const next = (current + vyEdge + 26) % 26;
+        this.initialsSlots[this.initialsIndex] = String.fromCharCode(65 + next);
+      }
+      if (input.confirmPressed) {
+        if (this.initialsIndex < 2) {
+          this.initialsIndex += 1;
+        } else {
+          this.saveRunScore();
+        }
+      }
+      return;
+    }
+
+    if (input.confirmPressed || input.backPressed) {
+      const target = this.scoresReturn;
+      this.screen = target;
+      this.audio.setTrack(target === 'paused' ? 'arena' : 'title');
     }
   }
 
@@ -535,6 +779,7 @@ export class Game {
     this.emergencySparkTimer = 0;
     p.emergencySparkTimer = 0;
     this.combo += 1;
+    if (this.combo >= 25) this.unlockAchievementById('combo_25');
     this.comboTimer = COMBO_DECAY_TIME;
     const gained = Math.round(value * 10 * this.comboMult);
     this.score += gained;
@@ -800,6 +1045,8 @@ export class Game {
       this.triggerHitstop(0.035);
       this.spawnBurst(ecx, enemy.y, 8, '#ffcf56');
       this.addFloatingText(ecx, enemy.y - 6, 'STOMP!', '#ffcf56', 0.55, 0.9);
+      this.skyStompCount += 1;
+      if (this.skyStompCount >= 3) this.unlockAchievementById('air_superiority');
       if (wasZero && p.alive) {
         p.ammo = Math.min(p.maxAmmo, p.ammo + 1);
         this.addFloatingText(p.x + p.w / 2, p.y - 12, '+1 SHARD', '#5ce67e', 0.6, 0.85);
@@ -1358,6 +1605,8 @@ export class Game {
     this.enemies.splice(idx, 1);
     this.director.onEnemyKilled();
     this.waveKillCount += 1;
+    this.enemiesKilled += 1;
+    if (this.enemiesKilled === 1) this.unlockAchievementById('first_blood');
 
     const points = Math.round(enemy.scoreValue * this.comboMult);
     this.score += points;
@@ -1428,6 +1677,13 @@ export class Game {
     this.boss = null;
     this.director.onEnemyKilled();
     this.waveKillCount += 1;
+    this.enemiesKilled += 1;
+    if (this.enemiesKilled === 1) this.unlockAchievementById('first_blood');
+    this.unlockAchievementById('boss_breaker');
+    if (this.mode === 'arcade' && this.arena.wave === 10) {
+      this.unlockAchievementById('arcade_champion');
+    }
+    this.audio.setTrack('arena');
     const points = Math.round(2000 * this.comboMult);
     this.score += points;
     this.addFloatingText(b.x + b.w / 2, b.y, `+${points}`, '#ffcf56', 1.2, 1.2);
@@ -1443,6 +1699,7 @@ export class Game {
     const p = this.player;
     if (!p.alive || p.invulnTimer > 0) return;
     if (this.screen !== 'playing' && this.screen !== 'wave_clear') return;
+    this.waveTookDamage = true;
     const char = CHARACTERS[p.characterId];
     if (p.shield) {
       p.shield = false;
@@ -1816,9 +2073,6 @@ export class Game {
         break;
     }
     ctx.restore();
-    if (this.audio.isMuted()) {
-      this.drawText(ctx, 'MUTE', VIRTUAL_WIDTH - 6, VIRTUAL_HEIGHT - 8, 6, '#f749a0', 'right');
-    }
   }
 
   private drawText(
@@ -1918,97 +2172,28 @@ export class Game {
   }
 
   private renderSelect(ctx: CanvasRenderingContext2D): void {
-    ctx.fillStyle = '#0d0a1a';
-    ctx.fillRect(0, 0, VIRTUAL_WIDTH, VIRTUAL_HEIGHT);
-    this.renderStars(ctx, 0.6);
-    this.drawText(ctx, 'CHOOSE YOUR RELIC BEARER', VIRTUAL_WIDTH / 2, 24, 11, '#ffcf56', 'center');
-    this.drawText(ctx, `MODE: ${this.mode.toUpperCase()}`, VIRTUAL_WIDTH / 2, 42, 7, '#3bf4fb', 'center');
-
-    for (let i = 0; i < CHARACTER_ORDER.length; i++) {
-      const char = CHARACTERS[CHARACTER_ORDER[i]];
-      const selected = i === this.selectIndex;
-      const x = 20 + i * 150;
-      const y = 58;
-      const w = 140;
-      const h = 158;
-      ctx.fillStyle = selected ? 'rgba(255, 207, 86, 0.14)' : 'rgba(20, 16, 38, 0.85)';
-      ctx.fillRect(x, y, w, h);
-      ctx.strokeStyle = selected ? char.accent : 'rgba(120, 110, 150, 0.5)';
-      ctx.lineWidth = selected ? 2 : 1;
-      ctx.strokeRect(x + 0.5, y + 0.5, w - 1, h - 1);
-
-      this.drawText(ctx, char.name, x + w / 2, y + 20, 12, char.accent, 'center');
-      this.drawText(ctx, char.title, x + w / 2, y + 38, 6, '#f7f4e8', 'center');
-      this.drawText(ctx, char.perkLabel, x + w / 2, y + 54, 6, '#ffcf56', 'center');
-      const stats: [string, string][] = [
-        ['SPD', String(char.moveSpeed)],
-        ['JUMP', String(Math.abs(char.jumpVel))],
-        ['AMMO', String(char.maxAmmo)],
-        ['MAGNET', String(char.magnetRadius)],
-        ['STOMP', `+${char.stompRadiusBonus}`],
-        ['SHIELD', char.startShield ? 'YES' : 'NO'],
-      ];
-      for (let s = 0; s < stats.length; s++) {
-        const sy = y + 72 + s * 11;
-        this.drawText(ctx, stats[s][0], x + 14, sy, 6, '#8f88a3');
-        this.drawText(ctx, stats[s][1], x + w - 14, sy, 6, '#f7f4e8', 'right');
-      }
-      this.drawText(ctx, char.perkDesc, x + w / 2, y + h - 8, 5, '#b8b0cc', 'center');
-    }
-
-    this.drawText(
-      ctx,
-      'A/D SELECT · ENTER START · ESC BACK',
-      VIRTUAL_WIDTH / 2,
-      240,
-      7,
-      '#3bf4fb',
-      'center'
-    );
+    renderCharacterSelect(ctx, {
+      selectedIdx: this.selectIndex,
+      chars: CHARACTER_ORDER.map((id) => CHARACTERS[id]),
+      time: this.time,
+      assets: this.assets,
+    });
+    this.drawText(ctx, `MODE: ${this.mode.toUpperCase()}`, VIRTUAL_WIDTH - 8, 8, 5, '#3bf4fb', 'right');
   }
 
   private renderControls(ctx: CanvasRenderingContext2D): void {
-    ctx.fillStyle = '#0d0a1a';
-    ctx.fillRect(0, 0, VIRTUAL_WIDTH, VIRTUAL_HEIGHT);
-    this.renderStars(ctx, 0.4);
-    this.drawText(ctx, 'CONTROLS', VIRTUAL_WIDTH / 2, 28, 14, '#ffcf56', 'center');
-    const lines = [
-      'MOVE       A / D  OR  ARROWS',
-      'JUMP       W / SPACE / UP',
-      'AIM        MOUSE OR I / L / GAMEPAD',
-      'FIRE       J / Z / LEFT CLICK',
-      'SOLAR BASH SHIFT / K / X / E / RIGHT CLICK',
-      'WEAPONS    1-5 OR Q / TAB / WHEEL',
-      'PAUSE      ESC / P',
-      'MUTE       M',
-      'DROP-THRU  HOLD S / DOWN ON PLATFORMS',
-      '',
-      'SHARDS ARE YOUR ONLY AMMO. COLLECT THEM TO RELOAD',
-      'AND KEEP YOUR COMBO ALIVE. NO SHARDS = EMERGENCY SPARK.',
-    ];
-    for (let i = 0; i < lines.length; i++) {
-      this.drawText(ctx, lines[i], 58, 58 + i * 14, 6, i >= 10 ? '#5ce67e' : '#f7f4e8');
-    }
-    this.drawText(ctx, 'ENTER / ESC BACK', VIRTUAL_WIDTH / 2, 246, 7, '#3bf4fb', 'center');
+    renderControlsScreen(ctx, { time: this.time });
   }
 
   private renderScores(ctx: CanvasRenderingContext2D): void {
-    ctx.fillStyle = '#0d0a1a';
-    ctx.fillRect(0, 0, VIRTUAL_WIDTH, VIRTUAL_HEIGHT);
-    this.renderStars(ctx, 0.5);
-    this.drawText(ctx, 'HIGH SCORES', VIRTUAL_WIDTH / 2, 30, 14, '#ffcf56', 'center');
-    const scores = loadHighScores();
-    if (scores.length === 0) {
-      this.drawText(ctx, 'NO SCORES YET — BE THE FIRST RELIC BEARER', VIRTUAL_WIDTH / 2, 130, 7, '#b8b0cc', 'center');
-    } else {
-      scores.slice(0, 9).forEach((entry, i) => {
-        const y = 62 + i * 17;
-        this.drawText(ctx, `${i + 1}. ${entry.initials}`, 90, y, 7, '#3bf4fb');
-        this.drawText(ctx, `${entry.score}`, 300, y, 7, '#ffcf56', 'right');
-        this.drawText(ctx, `W${entry.wave} ${entry.character.toUpperCase()} ${entry.mode.toUpperCase()}`, 460, y, 6, '#b8b0cc', 'right');
-      });
-    }
-    this.drawText(ctx, 'ENTER / ESC BACK', VIRTUAL_WIDTH / 2, 246, 7, '#3bf4fb', 'center');
+    renderScoresScreen(ctx, {
+      scores: this.highScores,
+      unlocked: this.unlocked,
+      time: this.time,
+      initials: this.initialsEntry
+        ? { slots: this.initialsSlots, index: this.initialsIndex }
+        : undefined,
+    });
   }
 
   private renderBackdrop(ctx: CanvasRenderingContext2D): void {
@@ -2385,6 +2570,10 @@ export class Game {
       ctx.arc(cx, cy, 9, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * frac);
       ctx.stroke();
     });
+
+    if (this.audio.isMuted()) {
+      this.drawText(ctx, 'M', VIRTUAL_WIDTH - 6, VIRTUAL_HEIGHT - 8, 6, '#f749a0', 'right');
+    }
   }
 
   private renderOverlayPanel(ctx: CanvasRenderingContext2D, h: number): void {
@@ -2398,20 +2587,21 @@ export class Game {
   }
 
   private renderPaused(ctx: CanvasRenderingContext2D): void {
-    this.renderOverlayPanel(ctx, 96);
-    this.drawText(ctx, 'PAUSED', VIRTUAL_WIDTH / 2, 108, 14, '#ffcf56', 'center');
-    this.drawText(ctx, 'ESC / ENTER: RESUME', VIRTUAL_WIDTH / 2, 136, 7, '#3bf4fb', 'center');
-    this.drawText(ctx, 'BACKSPACE: QUIT TO TITLE', VIRTUAL_WIDTH / 2, 154, 7, '#b8b0cc', 'center');
+    renderPauseMenu(ctx, { pausedIdx: this.pausedIndex, muted: this.audio.isMuted() });
   }
 
   private renderWaveClear(ctx: CanvasRenderingContext2D): void {
-    ctx.fillStyle = 'rgba(7, 6, 15, 0.35)';
-    ctx.fillRect(0, 0, VIRTUAL_WIDTH, VIRTUAL_HEIGHT);
-    this.drawText(ctx, `WAVE ${this.arena.wave} CLEARED`, VIRTUAL_WIDTH / 2, 108, 13, '#5ce67e', 'center');
-    const nextWave = this.arena.wave + 1;
-    if (this.mode === 'arcade' && nextWave <= 10) {
-      this.drawText(ctx, `NEXT: WAVE ${nextWave}`, VIRTUAL_WIDTH / 2, 130, 7, '#ffcf56', 'center');
-    }
+    renderWaveClearBanner(ctx, {
+      wave: this.arena.wave,
+      stats: {
+        kills: this.waveKillCount,
+        score: this.score,
+        combo: this.combo,
+        nextWave: this.arena.wave + 1,
+        mode: this.mode,
+      },
+      time: this.time,
+    });
   }
 
   private renderGameOver(ctx: CanvasRenderingContext2D): void {

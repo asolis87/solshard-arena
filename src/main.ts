@@ -51,6 +51,12 @@ function bootstrap(canvasEl: HTMLCanvasElement, ctx: CanvasRenderingContext2D): 
   };
   input.attach(canvasEl, secret);
 
+  const unlockAudio = (): void => {
+    audio.unlock();
+  };
+  window.addEventListener('keydown', unlockAudio, { once: true });
+  window.addEventListener('pointerdown', unlockAudio, { once: true });
+
   const createGame = (): Game =>
     new Game({
       characterId: 'kai',
@@ -73,14 +79,18 @@ function bootstrap(canvasEl: HTMLCanvasElement, ctx: CanvasRenderingContext2D): 
   let loadTime = 0;
   let raf = 0;
   let downHeld = false;
+  let upHeld = false;
   window.addEventListener('keydown', (e) => {
     if (e.code === 'ArrowDown' || e.code === 'KeyS') downHeld = true;
+    if (e.code === 'ArrowUp' || e.code === 'KeyW') upHeld = true;
   });
   window.addEventListener('keyup', (e) => {
     if (e.code === 'ArrowDown' || e.code === 'KeyS') downHeld = false;
+    if (e.code === 'ArrowUp' || e.code === 'KeyW') upHeld = false;
   });
   window.addEventListener('blur', () => {
     downHeld = false;
+    upHeld = false;
   });
 
   const loop = (now: number): void => {
@@ -99,7 +109,7 @@ function bootstrap(canvasEl: HTMLCanvasElement, ctx: CanvasRenderingContext2D): 
     accum += frameDt;
     let steps = 0;
     while (accum >= FIXED_DT && steps < 4) {
-      const snap = { ...input.poll(), downHeld } as InputSnapshot & { downHeld: boolean };
+      const snap = { ...input.poll(), downHeld, moveY: (downHeld ? 1 : 0) - (upHeld ? 1 : 0) } as InputSnapshot & { downHeld: boolean; moveY: number };
       game.update(FIXED_DT, snap);
       accum -= FIXED_DT;
       steps += 1;
