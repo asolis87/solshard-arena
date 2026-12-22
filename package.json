@@ -1,0 +1,20 @@
+{
+  "name": "solshard-arena",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "SOLSHARD — 16-bit Mesoamerican Cyber-Alchemical Arena Shooter with Closed Physical Ammo Economy (Gentleman Game Jam)",
+  "scripts": {
+    "dev": "vite",
+    "build": "tsc --noEmit && vite build",
+    "preview": "vite preview",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "assets:slice": "python3 scripts/slice_assets.py"
+  },
+  "devDependencies": {
+    "typescript": "^5.8.2",
+    "vite": "^6.2.0",
+    "vitest": "^3.0.9"
+  }
+}

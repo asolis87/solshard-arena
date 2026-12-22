@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover"
+    />
+    <title>SOLSHARD — 10 Waves, 3 Lives, 0 Free Bullets</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Press+Start+2P&display=swap"
+      rel="stylesheet"
+    />
+  </head>
+  <body>
+    <div id="app">
+      <div id="stage-shell">
+        <canvas id="game-canvas" width="480" height="270"></canvas>
+        <div id="crt-overlay" class="hidden" aria-hidden="true"></div>
+        <div id="touch-controls" class="hidden" aria-label="Touch Controls">
+          <div class="touch-left">
+            <button class="touch-btn" data-touch="left" aria-label="Move Left">◀</button>
+            <button class="touch-btn" data-touch="right" aria-label="Move Right">▶</button>
+            <button class="touch-btn touch-jump" data-touch="jump" aria-label="Jump">▲</button>
+          </div>
+          <div class="touch-right">
+            <button class="touch-btn touch-small" data-touch="weaponPrev" aria-label="Prev Weapon">W-</button>
+            <button class="touch-btn touch-small" data-touch="weaponNext" aria-label="Next Weapon">W+</button>
+            <button class="touch-btn touch-bash" data-touch="bash" aria-label="Solar Bash">BASH</button>
+            <button class="touch-btn touch-fire" data-touch="fire" aria-label="Fire">FIRE</button>
+          </div>
+        </div>
+      </div>
+    </div>
+    <script type="module" src="/src/main.ts"></script>
+  </body>
+</html>
