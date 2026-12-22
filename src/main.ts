@@ -1,85 +1,117 @@
 import './styles.css';
-import { VIRTUAL_HEIGHT, VIRTUAL_WIDTH } from './engine/constants';
+import { FIXED_DT, MAX_FRAME_DT, VIRTUAL_HEIGHT, VIRTUAL_WIDTH } from './engine/constants';
 import { AssetStore } from './engine/assets';
 import { InputManager } from './engine/input';
 import type { InputSnapshot } from './engine/types';
+import { RetroAudio } from './game/audio';
+import { Game } from './game/game';
 
 const canvas = document.getElementById('game-canvas') as HTMLCanvasElement | null;
 
-interface BootState {
-  phase: 'loading' | 'title';
-  promptPulse: number;
-  time: number;
+function drawLoading(ctx: CanvasRenderingContext2D, assets: AssetStore, time: number): void {
+  ctx.imageSmoothingEnabled = false;
+  ctx.fillStyle = '#07060f';
+  ctx.fillRect(0, 0, VIRTUAL_WIDTH, VIRTUAL_HEIGHT);
+
+  ctx.textAlign = 'center';
+  ctx.fillStyle = '#3bf4fb';
+  ctx.font = '8px "Press Start 2P", monospace';
+  ctx.fillText('SOLSHARD', VIRTUAL_WIDTH / 2, 72);
+
+  ctx.fillStyle = '#ffcf56';
+  ctx.font = '10px "Press Start 2P", monospace';
+  ctx.fillText('LOADING ASSETS…', VIRTUAL_WIDTH / 2, VIRTUAL_HEIGHT / 2 - 6);
+
+  const total = assets.totalCount;
+  const loaded = assets.loadedCount;
+  ctx.fillStyle = '#f7f4e8';
+  ctx.font = '7px "Press Start 2P", monospace';
+  ctx.fillText(total > 0 ? `${loaded}/${total}` : '…', VIRTUAL_WIDTH / 2, VIRTUAL_HEIGHT / 2 + 14);
+
+  const pulse = 0.4 + 0.6 * Math.abs(Math.sin(time * 4));
+  ctx.globalAlpha = pulse;
+  ctx.fillStyle = '#5ce67e';
+  ctx.fillRect(VIRTUAL_WIDTH / 2 - 24, VIRTUAL_HEIGHT / 2 + 28, Math.round(48 * pulse), 3);
+  ctx.globalAlpha = 1;
 }
 
-function bootstrap(canvas: HTMLCanvasElement, ctx: CanvasRenderingContext2D): void {
+function bootstrap(canvasEl: HTMLCanvasElement, ctx: CanvasRenderingContext2D): void {
   const assets = new AssetStore();
+  const audio = new RetroAudio();
   const input = new InputManager();
-  const state: BootState = { phase: 'loading', promptPulse: 0, time: 0 };
+
   const overlay = document.getElementById('crt-overlay') as HTMLElement | null;
   overlay?.classList.remove('hidden');
 
+  let game: Game | null = null;
+
   const secret = (): void => {
-    state.promptPulse = 1.2;
+    if (game) game.triggerSecret();
+    else audio.playSecret();
   };
-  input.attach(canvas, secret);
+  input.attach(canvasEl, secret);
+
+  const createGame = (): Game =>
+    new Game({
+      characterId: 'kai',
+      mode: 'arcade',
+      audio,
+      assets,
+    });
+
+  void assets
+    .load()
+    .then(() => {
+      game = createGame();
+    })
+    .catch(() => {
+      game = createGame();
+    });
 
   let last = performance.now();
+  let accum = 0;
+  let loadTime = 0;
   let raf = 0;
-  const loop = (now: number): void => {
-    const dt = Math.min((now - last) / 1000, 0.05);
-    last = now;
-    state.time += dt;
-    if (state.promptPulse > 0) state.promptPulse = Math.max(0, state.promptPulse - dt);
+  let downHeld = false;
+  window.addEventListener('keydown', (e) => {
+    if (e.code === 'ArrowDown' || e.code === 'KeyS') downHeld = true;
+  });
+  window.addEventListener('keyup', (e) => {
+    if (e.code === 'ArrowDown' || e.code === 'KeyS') downHeld = false;
+  });
+  window.addEventListener('blur', () => {
+    downHeld = false;
+  });
 
-    const snap: InputSnapshot = input.poll();
+  const loop = (now: number): void => {
+    const frameDt = Math.min(Math.max(0, (now - last) / 1000), MAX_FRAME_DT);
+    last = now;
+
+    if (!game) {
+      loadTime += frameDt;
+      drawLoading(ctx, assets, loadTime);
+      // Drain one-shot input buffers while loading.
+      input.poll();
+      raf = requestAnimationFrame(loop);
+      return;
+    }
+
+    accum += frameDt;
+    let steps = 0;
+    while (accum >= FIXED_DT && steps < 4) {
+      const snap = { ...input.poll(), downHeld } as InputSnapshot & { downHeld: boolean };
+      game.update(FIXED_DT, snap);
+      accum -= FIXED_DT;
+      steps += 1;
+    }
+    if (accum > FIXED_DT) accum = 0;
 
     ctx.imageSmoothingEnabled = false;
-    ctx.fillStyle = '#07060f';
-    ctx.fillRect(0, 0, VIRTUAL_WIDTH, VIRTUAL_HEIGHT);
-
-    if (state.phase === 'loading') {
-      ctx.fillStyle = '#ffcf56';
-      ctx.font = '10px "Press Start 2P", monospace';
-      ctx.textAlign = 'center';
-      ctx.fillText(
-        assets.ready ? 'LOADING ASSETS…' : 'SOLSHARD · SUMMONING',
-        VIRTUAL_WIDTH / 2,
-        VIRTUAL_HEIGHT / 2
-      );
-      if (assets.ready) state.phase = 'title';
-    } else {
-      const bg = assets.get('bg_title');
-      if (bg) ctx.drawImage(bg, 0, 0, VIRTUAL_WIDTH, VIRTUAL_HEIGHT);
-      else {
-        ctx.fillStyle = '#16112b';
-        ctx.fillRect(0, 0, VIRTUAL_WIDTH, VIRTUAL_HEIGHT);
-      }
-
-      ctx.fillStyle = 'rgba(7, 6, 15, 0.62)';
-      ctx.fillRect(0, VIRTUAL_HEIGHT - 88, VIRTUAL_WIDTH, 88);
-      ctx.textAlign = 'center';
-      ctx.fillStyle = '#ffcf56';
-      ctx.font = '22px "Press Start 2P", monospace';
-      ctx.fillText('SOLSHARD', VIRTUAL_WIDTH / 2, 74);
-      ctx.fillStyle = '#3bf4fb';
-      ctx.font = '8px "Press Start 2P", monospace';
-      ctx.fillText('10 WAVES · 3 LIVES · CLOSED SHARD ECONOMY', VIRTUAL_WIDTH / 2, 94);
-      ctx.fillStyle = '#f7f4e8';
-      ctx.font = '8px "Press Start 2P", monospace';
-      const pulse = 0.55 + 0.45 * Math.sin(state.time * 3.2) + state.promptPulse * 0.4;
-      ctx.globalAlpha = Math.min(1, pulse);
-      ctx.fillText('ARENA BOOTSTRAP READY — FULL BATTLE IN NEXT BUILD', VIRTUAL_WIDTH / 2, 206);
-      ctx.globalAlpha = 1;
-      if (snap.mutePressed || snap.confirmPressed) {
-        ctx.fillStyle = snap.mutePressed ? '#f749a0' : '#5ce67e';
-        ctx.fillRect(VIRTUAL_WIDTH / 2 - 3, 222, 6, 6);
-      }
-    }
+    game.render(ctx);
     raf = requestAnimationFrame(loop);
   };
-  raf = requestAnimationFrame(loop);
 
+  raf = requestAnimationFrame(loop);
   window.addEventListener('beforeunload', () => cancelAnimationFrame(raf));
 }
 
